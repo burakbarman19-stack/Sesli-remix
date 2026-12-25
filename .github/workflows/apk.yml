@@ -1,0 +1,426 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Proje dosyalari
+        run: |
+          mkdir -p app/src/main/java/com/sesli/remix app/src/main/res/xml
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.7.3' apply false
+            id 'org.jetbrains.kotlin.android' version '2.0.21' apply false
+          }
+          EOF
+          echo 'android.useAndroidX=true' > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android {
+            namespace 'com.sesli.remix'
+            compileSdk 35
+            defaultConfig { applicationId 'com.sesli.remix'; minSdk 30; targetSdk 35; versionCode 3; versionName '2.1' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <queries>
+              <intent><action android:name="android.speech.RecognitionService"/></intent>
+              <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+            </queries>
+            <application android:label="Sesli Remix">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Voice" android:exported="true"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/service"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagIncludeNotImportantViews"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"
+              android:packageNames="com.instagram.android"/>
+          EOF
+          cat > app/src/main/java/com/sesli/remix/Main.kt <<'EOF'
+          package com.sesli.remix
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+
+          class Main : Activity() {
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 200, 48, 48) }
+                  box.addView(Button(this).apply {
+                      text = "1. Mikrofon izni"
+                      setOnClickListener { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1) }
+                  })
+                  box.addView(Button(this).apply {
+                      text = "2. Eri艧ilebilirli臒i a莽"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  })
+                  setContentView(box)
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/sesli/remix/Voice.kt <<'EOF'
+          package com.sesli.remix
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.*
+          import android.graphics.*
+          import android.os.*
+          import android.speech.*
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import android.view.*
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import android.widget.Toast
+          import java.util.Locale
+
+          class Orb(context: Context) : View(context) {
+              var active = false
+              var level = 0f
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val colors = intArrayOf(0xFF2FD8FF.toInt(), 0xFFB04BFF.toInt(), 0xFFFF3D81.toInt())
+
+              override fun onDraw(c: Canvas) {
+                  val t = if (active) SystemClock.uptimeMillis() / 350.0 else 0.0
+                  val x = width / 2f
+                  val r = width * (if (active) 0.28f + level.coerceIn(0f, 10f) / 100f else 0.22f)
+                  paint.color = 0xCC101020.toInt()
+                  c.drawCircle(x, x, r * 1.2f, paint)
+                  colors.forEachIndexed { i, color ->
+                      val a = t + i * 2.094
+                      paint.color = color
+                      paint.alpha = 150
+                      c.drawCircle(x + (Math.cos(a) * r * 0.3).toFloat(), x + (Math.sin(a) * r * 0.3).toFloat(), r * 0.75f, paint)
+                  }
+                  if (active) postInvalidateOnAnimation()
+              }
+          }
+
+          class Voice : AccessibilityService() {
+              private val ui = Handler(Looper.getMainLooper())
+              private val tr = Locale("tr", "TR")
+              private val insta = "com.instagram.android"
+              private val wake = Regex("^(hey|hay|ey) (remix|remiks)[ ,.]*")
+              private var orb: Orb? = null
+              private var rec: SpeechRecognizer? = null
+              private var tts: TextToSpeech? = null
+              private var listening = false
+              private var speaking = false
+              private var armedUntil = 0L
+              private val again = Runnable { listen() }
+              @Volatile private var busy = false
+              @Volatile private var stop = false
+
+              override fun onServiceConnected() {
+                  tts = TextToSpeech(this) { if (it == TextToSpeech.SUCCESS) tts?.language = tr }
+                  tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                      override fun onStart(id: String?) {}
+                      override fun onDone(id: String?) { resume() }
+                      @Deprecated("Deprecated in Java")
+                      override fun onError(id: String?) { resume() }
+                  })
+                  val o = Orb(this).apply { setOnClickListener { wakeUp() } }
+                  val size = (72 * resources.displayMetrics.density).toInt()
+                  val p = WindowManager.LayoutParams(size, size,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT)
+                  p.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                  getSystemService(WindowManager::class.java).addView(o, p)
+                  orb = o
+                  watch()
+              }
+
+              // Instagram a莽谋kken kendili臒inden dinle, 莽谋k谋nca kapat
+              private fun watch() {
+                  val pkg = rootInActiveWindow?.packageName?.toString()
+                  if (pkg == insta) {
+                      orb?.visibility = View.VISIBLE
+                      if (!listening) { listening = true; listen() }
+                  } else if (pkg != null && pkg != packageName) {
+                      orb?.visibility = View.GONE
+                      if (listening) silence()
+                  }
+                  glow(busy || speaking || SystemClock.uptimeMillis() < armedUntil)
+                  ui.postDelayed({ watch() }, 1000)
+              }
+
+              private fun glow(on: Boolean) { orb?.active = on; orb?.invalidate() }
+
+              private fun silence() {
+                  listening = false
+                  speaking = false
+                  stop = true
+                  armedUntil = 0L
+                  tts?.stop()
+                  ui.removeCallbacks(again)
+                  rec?.destroy()
+                  rec = null
+              }
+
+              private fun later(ms: Long) { ui.removeCallbacks(again); ui.postDelayed(again, ms) }
+
+              private fun resume() {
+                  ui.post {
+                      speaking = false
+                      if (armedUntil > 0) armedUntil = SystemClock.uptimeMillis() + 8000
+                      later(200)
+                  }
+              }
+
+              private fun wakeUp() {
+                  armedUntil = SystemClock.uptimeMillis() + 8000
+                  say("Dinliyorum")
+              }
+
+              private fun listen() {
+                  if (!listening || speaking) return
+                  rec?.destroy()
+                  val r = SpeechRecognizer.createSpeechRecognizer(this)
+                  rec = r
+                  r.setRecognitionListener(object : RecognitionListener {
+                      override fun onResults(b: Bundle) {
+                          later(100)
+                          b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let { hear(it) }
+                      }
+                      override fun onError(e: Int) {
+                          if (e == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) { say("Mikrofon izni yok"); listening = false }
+                          else later(400)
+                      }
+                      override fun onRmsChanged(v: Float) { orb?.level = v }
+                      override fun onReadyForSpeech(p: Bundle?) {}
+                      override fun onBeginningOfSpeech() {}
+                      override fun onBufferReceived(b: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onPartialResults(b: Bundle?) {}
+                      override fun onEvent(t: Int, b: Bundle?) {}
+                  })
+                  r.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "tr-TR"))
+              }
+
+              // "Hey Remix" duyulmadan komut 莽al谋艧maz
+              private fun hear(heard: String) {
+                  val text = heard.trim()
+                  val low = text.lowercase(tr)
+                  if (busy) { if (wake.replace(low, "") == "dur") command("dur"); return }
+                  val m = wake.find(low)
+                  val rest = if (m != null) text.substring(m.value.length) else text
+                  if (m != null && rest.isEmpty()) { wakeUp(); return }
+                  if (m == null && SystemClock.uptimeMillis() > armedUntil) return
+                  armedUntil = 0L
+                  command(rest)
+              }
+
+              private fun command(raw: String) {
+                  val c = raw.lowercase(tr).trim()
+                  if (c == "dur") { stop = true; say("Durduruldu"); return }
+                  if (busy || rootInActiveWindow?.packageName?.toString() != insta) return
+                  busy = true; stop = false
+                  glow(true)
+                  Thread {
+                      try {
+                          when {
+                              c == "remix at" || c == "remiks at" -> { remix(); say("Haz谋r. Yaz谋y谋 s枚yle") }
+                              c.startsWith("haz谋rla ") -> { val t = raw.trim().substring(8).trim(); remix(); pause(3000); caption(t) }
+                              c == "haz谋rla" -> say("Haz谋rla dedikten sonra yaz谋y谋 da s枚yle")
+                              c.startsWith("yaz谋 ") -> caption(raw.substring(5))
+                              c.startsWith("a莽谋klama ") -> { type(raw.substring(9)); say("A莽谋klama yaz谋ld谋") }
+                              c == "g枚nder" -> { send(); say("Payla艧谋ld谋") }
+                              c == "be臒en" -> { click("Be臒en", exact = true); say("Be臒endim") }
+                              c == "kayd谋r" -> swipe(.5f, .75f, .5f, .25f)
+                              c == "geri" -> performGlobalAction(GLOBAL_ACTION_BACK)
+                              c == "ekran" -> copyScreen()
+                              else -> say("Anlamad谋m: $raw")
+                          }
+                      } catch (e: Exception) { say(e.message ?: "Hata") }
+                      busy = false
+                  }.start()
+              }
+
+              private fun remix() {
+                  say("Tamam, remiksliyorum")
+                  click("Di臒er", "Daha fazla", "More")
+                  click("Remiksleme", exact = true)
+                  click("T眉m remiksleri g枚r")
+                  pause(2500)
+                  if (find(listOf("Remiksle", "Done"), true) != null) click("Remiksle", "Done", exact = true)
+                  else tap(.5f, .908f)
+                  pause(1000)
+                  if (find(listOf("Sekans"), true) != null) click("Remiksle", exact = true)
+              }
+
+              private fun caption(text: String) {
+                  click("Metin", exact = true)
+                  type(text)
+                  click("Bitti", exact = true)
+                  pause(1000)
+                  if (find(listOf("Filtre"), false) == null) click("Videoyu d眉zenle")
+                  pause(800)
+                  if (find(listOf("Filtre"), false) == null) swipe(.9f, .92f, .2f, .92f)
+                  click("Filtre")
+                  pause(800)
+                  var n = 0
+                  while (find(listOf("Jaipur"), false) == null && n++ < 12) swipe(.85f, .85f, .2f, .85f)
+                  click("Jaipur")
+                  click("Bitti", exact = true)
+                  pause(800)
+                  click("陌leri", "Sonraki", "Next")
+                  say("艦imdi a莽谋klamay谋 s枚yle")
+              }
+
+              private fun send() {
+                  var s = trialSwitch()
+                  if (!s.isChecked) {
+                      press(s)
+                      pause(1500)
+                      if (find(listOf("S谋n谋ra ula艧t谋n"), false) != null) {
+                          click("Tamam", exact = true)
+                          throw Exception("Deneme s谋n谋r谋 dolu. Payla艧谋lmad谋.")
+                      }
+                      s = trialSwitch()
+                  }
+                  if (!s.isChecked) throw Exception("Deneme a莽谋lamad谋. Payla艧谋lmad谋.")
+                  click("Payla艧", exact = true)
+              }
+
+              private fun trialSwitch(): AccessibilityNodeInfo {
+                  var row = find(listOf("Deneme"), true) ?: throw Exception("Deneme bulunamad谋. Payla艧谋lmad谋.")
+                  repeat(4) {
+                      val found = nodes(row).filter { it.isCheckable }
+                      if (found.size == 1) return found[0]
+                      if (found.size > 1) throw Exception("Deneme d眉臒mesi belirsiz. Payla艧谋lmad谋.")
+                      row = row.parent ?: throw Exception("Deneme d眉臒mesi yok. Payla艧谋lmad谋.")
+                  }
+                  throw Exception("Deneme d眉臒mesi yok. Payla艧谋lmad谋.")
+              }
+
+              private fun nodes(n: AccessibilityNodeInfo): List<AccessibilityNodeInfo> =
+                  listOf(n) + (0 until n.childCount).mapNotNull { n.getChild(it) }.flatMap { nodes(it) }
+
+              private fun screen(): List<AccessibilityNodeInfo> {
+                  val r = rootInActiveWindow ?: return emptyList()
+                  if (r.packageName?.toString() != insta) throw Exception("Instagram a莽谋k de臒il")
+                  return nodes(r).filter { it.isVisibleToUser }
+              }
+
+              private fun find(labels: List<String>, exact: Boolean): AccessibilityNodeInfo? {
+                  val all = screen()
+                  for (l in labels) {
+                      val want = l.lowercase(tr)
+                      fun texts(n: AccessibilityNodeInfo) = listOfNotNull(n.text, n.contentDescription).map { it.toString().lowercase(tr).trim() }
+                      val hit = all.firstOrNull { n -> texts(n).any { it == want } }
+                          ?: if (exact) null else all.firstOrNull { n -> texts(n).any { want in it } }
+                      if (hit != null) return hit
+                  }
+                  return null
+              }
+
+              private fun click(vararg labels: String, exact: Boolean = false) {
+                  repeat(20) {
+                      val n = find(labels.toList(), exact)
+                      if (n != null) { press(n); pause(700); return }
+                      pause(400)
+                  }
+                  throw Exception("Bulamad谋m: ${labels[0]}")
+              }
+
+              private fun press(n: AccessibilityNodeInfo) {
+                  if (stop) throw Exception("Durduruldu")
+                  var x: AccessibilityNodeInfo? = n
+                  while (x != null && !x.isClickable) x = x.parent
+                  if (x?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return
+                  val r = Rect(); n.getBoundsInScreen(r)
+                  gesture(r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), 60)
+              }
+
+              private fun type(text: String) {
+                  pause(800)
+                  val e = screen().firstOrNull { it.isEditable } ?: throw Exception("Yaz谋 alan谋 yok")
+                  val a = Bundle()
+                  a.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                  e.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, a)
+                  pause(600)
+              }
+
+              private fun tap(x: Float, y: Float) {
+                  val d = resources.displayMetrics
+                  gesture(x * d.widthPixels, y * d.heightPixels, x * d.widthPixels, y * d.heightPixels, 60)
+              }
+
+              private fun swipe(x1: Float, y1: Float, x2: Float, y2: Float) {
+                  val d = resources.displayMetrics
+                  gesture(x1 * d.widthPixels, y1 * d.heightPixels, x2 * d.widthPixels, y2 * d.heightPixels, 250)
+                  pause(600)
+              }
+
+              private fun gesture(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long) {
+                  if (stop) throw Exception("Durduruldu")
+                  val p = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
+                  dispatchGesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, ms)).build(), null, null)
+              }
+
+              private fun copyScreen() {
+                  val s = screen().filter { it.text != null || it.contentDescription != null }
+                      .joinToString("\n") { "${it.text} | ${it.contentDescription}" }
+                  getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("ekran", s))
+                  say("Ekran kopyaland谋")
+              }
+
+              private fun pause(ms: Long) { if (stop) throw Exception("Durduruldu"); Thread.sleep(ms) }
+
+              // Konu艧urken mikrofonu kapat ki kendi sesini duymas谋n
+              private fun say(s: String) {
+                  ui.post {
+                      Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+                      speaking = true
+                      rec?.cancel()
+                      glow(true)
+                      if (tts?.speak(s, TextToSpeech.QUEUE_FLUSH, null, "s") != TextToSpeech.SUCCESS) resume()
+                  }
+              }
+
+              override fun onDestroy() { silence(); tts?.shutdown(); super.onDestroy() }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SesliRemix
+          path: app/build/outputs/apk/debug/app-debug.apk
